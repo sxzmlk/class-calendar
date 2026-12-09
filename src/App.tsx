@@ -2,21 +2,44 @@ import {
   AlertTriangle,
   CalendarPlus,
   ClipboardPlus,
-  Copy,
-  EyeOff,
+  Database,
+  Eye,
+  Lock,
+  LogOut,
   Plus,
+  RefreshCw,
   Search,
   Settings2,
   Share2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BackendApiError,
+  adminCheckSession,
+  adminClearEvents,
+  adminDeleteEvent,
+  adminLogout,
+  adminReplaceAll,
+  adminUpdateMeta,
+  adminUpsertEvents,
+  fetchCloudCalendar,
+} from './api/supabaseClient';
+import { AdminAuthGate } from './components/AdminAuthGate';
 import { EventDetailSheet } from './components/EventDetailSheet';
 import { EventRow } from './components/EventRow';
 import { MonthCalendar } from './components/MonthCalendar';
 import { NoticeImporterSheet } from './components/NoticeImporterSheet';
 import { SettingsSheet } from './components/SettingsSheet';
 import { ShareSheet } from './components/ShareSheet';
+import {
+  type BackendConfig,
+  clearAdminSessionToken,
+  clearLocalBackendOverride,
+  loadAdminSessionToken,
+  resolveBackendConfig,
+  saveAdminSessionToken,
+} from './config/backend';
 import {
   CATEGORY_LIST,
   type CalendarBundle,
@@ -47,6 +70,7 @@ import {
 } from './utils/storage';
 
 type ViewStatusFilter = 'todo' | 'all' | 'done';
+type AppRoute = 'student' | 'admin' | 'shared-hash';
 
 interface EventGroup {
   id: string;
@@ -55,25 +79,59 @@ interface EventGroup {
   items: CalendarEvent[];
 }
 
+function parseRouteFromHash(hash: string): { route: AppRoute; shareToken: string | null } {
+  const clean = hash.trim();
+  if (/^#\/?admin(?:\/|$|\?)/i.test(clean)) {
+    return { route: 'admin', shareToken: null };
+  }
+  const shareToken = extractShareTokenFromHash(clean);
+  if (shareToken) {
+    return { route: 'shared-hash', shareToken };
+  }
+  return { route: 'student', shareToken: null };
+}
+
 export default function App() {
-  const initialHashToken =
-    typeof window !== 'undefined' ? extractShareTokenFromHash(window.location.hash) : null;
-  const initialSharedBundle = initialHashToken ? decodeShareBundle(initialHashToken) : null;
-
-  const [adminState] = useState(() => loadAdminBundle());
-  const [adminBundle, setAdminBundle] = useState<CalendarBundle>(adminState.bundle);
-  const [showDemoBanner, setShowDemoBanner] = useState<boolean>(adminState.isFirstDemo);
-
-  const [sharedBundle, setSharedBundle] = useState<CalendarBundle | null>(initialSharedBundle);
-  const [shareLinkBroken, setShareLinkBroken] = useState<boolean>(
-    Boolean(initialHashToken && !initialSharedBundle)
+  const initialRouteInfo = useMemo(
+    () => parseRouteFromHash(typeof window !== 'undefined' ? window.location.hash : ''),
+    []
   );
-  const [previewStudentMode, setPreviewStudentMode] = useState(false);
 
+  const [route, setRoute] = useState<AppRoute>(initialRouteInfo.route);
+  const [hashSharedBundle, setHashSharedBundle] = useState<CalendarBundle | null>(() =>
+    initialRouteInfo.shareToken ? decodeShareBundle(initialRouteInfo.shareToken) : null
+  );
+  const [shareLinkBroken, setShareLinkBroken] = useState<boolean>(
+    Boolean(initialRouteInfo.shareToken && !decodeShareBundle(initialRouteInfo.shareToken))
+  );
+
+  // Local workspace fallback (used before connecting Supabase or as offline cache)
+  const [localInitial] = useState(() => loadAdminBundle());
+  const [localBundle, setLocalBundle] = useState<CalendarBundle>(localInitial.bundle);
+  const [showDemoBanner, setShowDemoBanner] = useState<boolean>(localInitial.isFirstDemo);
+
+  // Cloud backend state
+  const [backendConfig, setBackendConfig] = useState<BackendConfig>({
+    supabaseUrl: '',
+    supabaseAnonKey: '',
+    source: 'none',
+  });
+  const [backendBootstrapped, setBackendBootstrapped] = useState(false);
+  const [cloudBundle, setCloudBundle] = useState<CalendarBundle | null>(null);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const [cloudSaving, setCloudSaving] = useState(false);
+
+  // Admin authentication & local preview toggle
+  const [adminToken, setAdminToken] = useState<string | null>(() => loadAdminSessionToken());
+  const [sessionChecked, setSessionChecked] = useState(false);
+  const [adminLocalPreview, setAdminLocalPreview] = useState(false);
+
+  // Personal student progress & local LLM settings
   const [doneIds, setDoneIds] = useState<Set<string>>(() => loadDoneIds());
   const [llmConfig, setLlmConfig] = useState<LlmConfig>(() => loadLlmConfig());
 
-  // Calendar navigation & filtering
+  // Calendar navigation & filters
   const nowInit = useMemo(() => new Date(), []);
   const [calYear, setCalYear] = useState(nowInit.getFullYear());
   const [calMonth, setCalMonth] = useState(nowInit.getMonth());
@@ -93,8 +151,8 @@ export default function App() {
   const [shareOpen, setShareOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  // Toast feedback
   const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const lastRefreshRef = useRef<number>(0);
 
   const showToast = useCallback((message: string) => {
     setToastMsg(message);
@@ -102,54 +160,144 @@ export default function App() {
 
   useEffect(() => {
     if (!toastMsg) return;
-    const timer = setTimeout(() => setToastMsg(null), 2200);
+    const timer = setTimeout(() => setToastMsg(null), 2400);
     return () => clearTimeout(timer);
   }, [toastMsg]);
 
-  // Listen to hash changes (e.g. navigating between shared URLs)
+  const navigateHash = useCallback((targetHash: string) => {
+    if (typeof window === 'undefined') return;
+    if (targetHash === '' || targetHash === '#/') {
+      window.history.pushState(null, '', window.location.pathname + window.location.search);
+      setRoute('student');
+      setHashSharedBundle(null);
+      setShareLinkBroken(false);
+      return;
+    }
+    window.location.hash = targetHash;
+  }, []);
+
+  // Listen to browser hash navigation
   useEffect(() => {
     const onHashChange = () => {
-      const token = extractShareTokenFromHash(window.location.hash);
-      if (!token) {
-        setSharedBundle(null);
+      const info = parseRouteFromHash(window.location.hash);
+      setRoute(info.route);
+      if (info.route === 'shared-hash' && info.shareToken) {
+        const decoded = decodeShareBundle(info.shareToken);
+        setHashSharedBundle(decoded);
+        setShareLinkBroken(!decoded);
+      } else {
+        setHashSharedBundle(null);
         setShareLinkBroken(false);
-        return;
       }
-      const decoded = decodeShareBundle(token);
-      setSharedBundle(decoded);
-      setShareLinkBroken(!decoded);
-      setPreviewStudentMode(false);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Optional static hosted data/events.json loader when no #s= hash is present
+  const refreshCloudData = useCallback(
+    async (cfg: BackendConfig, silent = false) => {
+      if (cfg.source === 'none') return;
+      if (!silent) setCloudLoading(true);
+      setCloudError(null);
+      try {
+        const remote = await fetchCloudCalendar(cfg);
+        setCloudBundle(remote);
+        lastRefreshRef.current = Date.now();
+      } catch (err) {
+        setCloudError(err instanceof Error ? err.message : '拉取云端日程失败');
+      } finally {
+        if (!silent) setCloudLoading(false);
+      }
+    },
+    []
+  );
+
+  // Bootstrap backend config & optional static fallback
   useEffect(() => {
-    if (initialHashToken) return;
     let active = true;
-    void tryFetchStaticHostedBundle().then((hosted) => {
-      if (active && hosted) {
-        setSharedBundle(hosted);
+    void resolveBackendConfig().then(async (cfg) => {
+      if (!active) return;
+      setBackendConfig(cfg);
+      setBackendBootstrapped(true);
+
+      if (cfg.source !== 'none') {
+        await refreshCloudData(cfg, false);
+        if (!active) return;
+        const savedToken = loadAdminSessionToken();
+        if (savedToken) {
+          const valid = await adminCheckSession(cfg, savedToken);
+          if (!active) return;
+          if (!valid) {
+            clearAdminSessionToken();
+            setAdminToken(null);
+          }
+        }
+        setSessionChecked(true);
+      } else {
+        setSessionChecked(true);
+        const staticHosted = await tryFetchStaticHostedBundle();
+        if (active && staticHosted) {
+          setCloudBundle(staticHosted);
+        }
       }
     });
     return () => {
       active = false;
     };
-  }, [initialHashToken]);
+  }, [refreshCloudData]);
 
-  const isSharedView = Boolean(sharedBundle) || previewStudentMode;
-  const activeBundle = sharedBundle ?? adminBundle;
-
-  // Keep document title synchronized
+  // Auto-refresh student view when returning to the WeChat/browser tab (throttled 15s)
   useEffect(() => {
-    document.title = activeBundle.meta.title || '班级事务日历';
-  }, [activeBundle.meta.title]);
+    if (backendConfig.source === 'none') return;
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastRefreshRef.current > 15_000) {
+        void refreshCloudData(backendConfig, true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [backendConfig, refreshCloudData]);
 
-  const persistAdminBundle = useCallback((next: CalendarBundle) => {
-    setAdminBundle(next);
+  const isCloudConnected = backendConfig.source !== 'none';
+  const isAdminAuthenticated = isCloudConnected ? Boolean(adminToken) : adminLocalPreview;
+  const isAdminMode = route === 'admin' && isAdminAuthenticated;
+
+  const activeBundle: CalendarBundle = useMemo(() => {
+    if (route === 'shared-hash' && hashSharedBundle) {
+      return hashSharedBundle;
+    }
+    if (isCloudConnected) {
+      return cloudBundle ?? { version: 1, meta: { title: '班级事务日历', subtitle: '', updatedAt: Date.now() }, events: [] };
+    }
+    if (cloudBundle && route === 'student') {
+      return cloudBundle;
+    }
+    return localBundle;
+  }, [route, hashSharedBundle, isCloudConnected, cloudBundle, localBundle]);
+
+  useEffect(() => {
+    document.title = isAdminMode
+      ? `管理后台 · ${activeBundle.meta.title}`
+      : activeBundle.meta.title || '班级事务日历';
+  }, [activeBundle.meta.title, isAdminMode]);
+
+  const persistLocalBundle = useCallback((next: CalendarBundle) => {
+    setLocalBundle(next);
     saveAdminBundle(next);
   }, []);
+
+  const handleCloudMutationError = useCallback(
+    (err: unknown) => {
+      if (err instanceof BackendApiError && err.unauthorized) {
+        clearAdminSessionToken();
+        setAdminToken(null);
+        showToast('管理员会话已过期，请重新登录');
+        return;
+      }
+      showToast(err instanceof Error ? err.message : '云端保存失败，请重试');
+    },
+    [showToast]
+  );
 
   const handleCopy = useCallback(
     (text: string, label: string) => {
@@ -157,9 +305,7 @@ export default function App() {
         navigator.clipboard
           .writeText(text)
           .then(() => showToast(`已复制${label}`))
-          .catch(() => {
-            showToast(`复制失败，请手动长按复制${label}`);
-          });
+          .catch(() => showToast(`复制失败，请手动长按复制${label}`));
       } else {
         const ta = document.createElement('textarea');
         ta.value = text;
@@ -179,33 +325,50 @@ export default function App() {
     [showToast]
   );
 
-  const handleToggleDone = useCallback(
-    (id: string) => {
-      setDoneIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(id)) {
-          next.delete(id);
-        } else {
-          next.add(id);
-        }
-        saveDoneIds(next);
-        return next;
-      });
-    },
-    []
-  );
+  const handleToggleDone = useCallback((id: string) => {
+    setDoneIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      saveDoneIds(next);
+      return next;
+    });
+  }, []);
 
+  // Admin mutations (automatically route to Supabase cloud OR local fallback)
   const handleCommitImportedEvents = useCallback(
-    (newEvents: CalendarEvent[]) => {
+    async (newEvents: CalendarEvent[]) => {
+      if (isCloudConnected && adminToken) {
+        setCloudSaving(true);
+        try {
+          const updatedAt = await adminUpsertEvents(backendConfig, adminToken, newEvents);
+          setCloudBundle((prev) => ({
+            version: 1,
+            meta: {
+              title: prev?.meta.title || '班级事务日历',
+              subtitle: prev?.meta.subtitle || '',
+              updatedAt,
+            },
+            events: [...newEvents, ...(prev?.events ?? [])],
+          }));
+          setImporterOpen(false);
+          setSelectedDate(null);
+          setStatusFilter('todo');
+          showToast(`已发布 ${newEvents.length} 项事务，同学端刷新即可看到`);
+        } catch (err) {
+          handleCloudMutationError(err);
+        } finally {
+          setCloudSaving(false);
+        }
+        return;
+      }
+
       const nextBundle: CalendarBundle = {
-        ...adminBundle,
-        meta: {
-          ...adminBundle.meta,
-          updatedAt: Date.now(),
-        },
-        events: [...newEvents, ...adminBundle.events],
+        ...localBundle,
+        meta: { ...localBundle.meta, updatedAt: Date.now() },
+        events: [...newEvents, ...localBundle.events],
       };
-      persistAdminBundle(nextBundle);
+      persistLocalBundle(nextBundle);
       if (showDemoBanner) {
         dismissDemoBanner();
         setShowDemoBanner(false);
@@ -213,19 +376,57 @@ export default function App() {
       setImporterOpen(false);
       setSelectedDate(null);
       setStatusFilter('todo');
-      showToast(`已添加 ${newEvents.length} 项事务到日历`);
+      showToast(`已添加 ${newEvents.length} 项事务到本地日历`);
     },
-    [adminBundle, persistAdminBundle, showDemoBanner, showToast]
+    [
+      isCloudConnected,
+      adminToken,
+      backendConfig,
+      localBundle,
+      persistLocalBundle,
+      showDemoBanner,
+      showToast,
+      handleCloudMutationError,
+    ]
   );
 
   const handleSaveSingleEvent = useCallback(
-    (saved: CalendarEvent, isNew: boolean) => {
+    async (saved: CalendarEvent, isNew: boolean) => {
+      if (isCloudConnected && adminToken) {
+        setCloudSaving(true);
+        try {
+          const updatedAt = await adminUpsertEvents(backendConfig, adminToken, [saved]);
+          setCloudBundle((prev) => {
+            const currentEvents = prev?.events ?? [];
+            const nextEvents = isNew
+              ? [saved, ...currentEvents]
+              : currentEvents.map((ev) => (ev.id === saved.id ? saved : ev));
+            return {
+              version: 1,
+              meta: {
+                title: prev?.meta.title || '班级事务日历',
+                subtitle: prev?.meta.subtitle || '',
+                updatedAt,
+              },
+              events: nextEvents,
+            };
+          });
+          setDetailState(null);
+          showToast(isNew ? '已发布新事务到云端' : '修改已同步到云端');
+        } catch (err) {
+          handleCloudMutationError(err);
+        } finally {
+          setCloudSaving(false);
+        }
+        return;
+      }
+
       const nextEvents = isNew
-        ? [saved, ...adminBundle.events]
-        : adminBundle.events.map((ev) => (ev.id === saved.id ? saved : ev));
-      persistAdminBundle({
-        ...adminBundle,
-        meta: { ...adminBundle.meta, updatedAt: Date.now() },
+        ? [saved, ...localBundle.events]
+        : localBundle.events.map((ev) => (ev.id === saved.id ? saved : ev));
+      persistLocalBundle({
+        ...localBundle,
+        meta: { ...localBundle.meta, updatedAt: Date.now() },
         events: nextEvents,
       });
       if (showDemoBanner) {
@@ -235,38 +436,116 @@ export default function App() {
       setDetailState(null);
       showToast(isNew ? '已添加新事务' : '已保存修改');
     },
-    [adminBundle, persistAdminBundle, showDemoBanner, showToast]
+    [
+      isCloudConnected,
+      adminToken,
+      backendConfig,
+      localBundle,
+      persistLocalBundle,
+      showDemoBanner,
+      showToast,
+      handleCloudMutationError,
+    ]
   );
 
   const handleDeleteEvent = useCallback(
-    (id: string) => {
-      persistAdminBundle({
-        ...adminBundle,
-        meta: { ...adminBundle.meta, updatedAt: Date.now() },
-        events: adminBundle.events.filter((ev) => ev.id !== id),
+    async (id: string) => {
+      if (isCloudConnected && adminToken) {
+        setCloudSaving(true);
+        try {
+          const updatedAt = await adminDeleteEvent(backendConfig, adminToken, id);
+          setCloudBundle((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  meta: { ...prev.meta, updatedAt },
+                  events: prev.events.filter((ev) => ev.id !== id),
+                }
+              : prev
+          );
+          setDetailState(null);
+          showToast('已从云端删除该事务');
+        } catch (err) {
+          handleCloudMutationError(err);
+        } finally {
+          setCloudSaving(false);
+        }
+        return;
+      }
+
+      persistLocalBundle({
+        ...localBundle,
+        meta: { ...localBundle.meta, updatedAt: Date.now() },
+        events: localBundle.events.filter((ev) => ev.id !== id),
       });
       setDetailState(null);
       showToast('已删除该事务');
     },
-    [adminBundle, persistAdminBundle, showToast]
+    [
+      isCloudConnected,
+      adminToken,
+      backendConfig,
+      localBundle,
+      persistLocalBundle,
+      showToast,
+      handleCloudMutationError,
+    ]
   );
 
   const handleSaveMeta = useCallback(
-    (nextMeta: CalendarMeta) => {
-      persistAdminBundle({ ...adminBundle, meta: nextMeta });
+    async (nextMeta: CalendarMeta) => {
+      if (isCloudConnected && adminToken) {
+        setCloudSaving(true);
+        try {
+          const updatedAt = await adminUpdateMeta(backendConfig, adminToken, nextMeta);
+          setCloudBundle((prev) => ({
+            version: 1,
+            meta: { ...nextMeta, updatedAt },
+            events: prev?.events ?? [],
+          }));
+          showToast('日历信息已同步到云端');
+        } catch (err) {
+          handleCloudMutationError(err);
+        } finally {
+          setCloudSaving(false);
+        }
+        return;
+      }
+      persistLocalBundle({ ...localBundle, meta: nextMeta });
       showToast('日历设置已保存');
     },
-    [adminBundle, persistAdminBundle, showToast]
+    [
+      isCloudConnected,
+      adminToken,
+      backendConfig,
+      localBundle,
+      persistLocalBundle,
+      showToast,
+      handleCloudMutationError,
+    ]
   );
 
-  const handleSaveLlmConfig = useCallback((nextConfig: LlmConfig) => {
-    setLlmConfig(nextConfig);
-    saveLlmConfig(nextConfig);
-  }, []);
-
   const handleImportBundle = useCallback(
-    (imported: CalendarBundle) => {
-      persistAdminBundle({
+    async (imported: CalendarBundle) => {
+      if (isCloudConnected && adminToken) {
+        setCloudSaving(true);
+        try {
+          const updatedAt = await adminReplaceAll(backendConfig, adminToken, imported);
+          setCloudBundle({
+            ...imported,
+            meta: { ...imported.meta, updatedAt },
+          });
+          setSelectedDate(null);
+          showToast(`已导入并同步 ${imported.events.length} 项事务到云端`);
+        } catch (err) {
+          handleCloudMutationError(err);
+        } finally {
+          setCloudSaving(false);
+        }
+        return;
+      }
+
+      persistLocalBundle({
         ...imported,
         meta: { ...imported.meta, updatedAt: Date.now() },
       });
@@ -275,35 +554,67 @@ export default function App() {
       setSelectedDate(null);
       showToast(`已导入 ${imported.events.length} 项事务`);
     },
-    [persistAdminBundle, showToast]
+    [
+      isCloudConnected,
+      adminToken,
+      backendConfig,
+      persistLocalBundle,
+      showToast,
+      handleCloudMutationError,
+    ]
   );
 
-  const handleClearAllEvents = useCallback(() => {
-    persistAdminBundle({
-      ...adminBundle,
-      meta: { ...adminBundle.meta, updatedAt: Date.now() },
+  const handleClearAllEvents = useCallback(async () => {
+    if (isCloudConnected && adminToken) {
+      setCloudSaving(true);
+      try {
+        const updatedAt = await adminClearEvents(backendConfig, adminToken);
+        setCloudBundle((prev) =>
+          prev ? { ...prev, meta: { ...prev.meta, updatedAt }, events: [] } : prev
+        );
+        setSelectedDate(null);
+        showToast('已清空云端全部事务');
+      } catch (err) {
+        handleCloudMutationError(err);
+      } finally {
+        setCloudSaving(false);
+      }
+      return;
+    }
+
+    persistLocalBundle({
+      ...localBundle,
+      meta: { ...localBundle.meta, updatedAt: Date.now() },
       events: [],
     });
     dismissDemoBanner();
     setShowDemoBanner(false);
     setSelectedDate(null);
     showToast('已清空全部事务');
-  }, [adminBundle, persistAdminBundle, showToast]);
+  }, [
+    isCloudConnected,
+    adminToken,
+    backendConfig,
+    localBundle,
+    persistLocalBundle,
+    showToast,
+    handleCloudMutationError,
+  ]);
 
-  const handleCloneSharedToLocal = useCallback(() => {
-    if (!sharedBundle) return;
-    persistAdminBundle({
-      ...sharedBundle,
-      meta: { ...sharedBundle.meta, updatedAt: Date.now() },
-    });
-    dismissDemoBanner();
-    setShowDemoBanner(false);
-    setSharedBundle(null);
-    if (window.location.hash) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  const handleSaveLlmConfig = useCallback((nextConfig: LlmConfig) => {
+    setLlmConfig(nextConfig);
+    saveLlmConfig(nextConfig);
+  }, []);
+
+  const handleAdminLogout = useCallback(async () => {
+    if (isCloudConnected && adminToken) {
+      await adminLogout(backendConfig, adminToken);
     }
-    showToast('已导入到本地管理端，现在可以自由编辑与添加通知');
-  }, [sharedBundle, persistAdminBundle, showToast]);
+    clearAdminSessionToken();
+    setAdminToken(null);
+    setAdminLocalPreview(false);
+    showToast('已退出管理员登录');
+  }, [isCloudConnected, adminToken, backendConfig, showToast]);
 
   const handleExportAllIcs = useCallback(() => {
     const ics = buildIcsContent(activeBundle.events, activeBundle.meta.title);
@@ -312,7 +623,7 @@ export default function App() {
     showToast('已导出手机日历 (.ics)');
   }, [activeBundle, showToast]);
 
-  // Counts & Filtered Lists
+  // Filtering & Grouping
   const totalCount = activeBundle.events.length;
   const doneCount = useMemo(
     () => activeBundle.events.filter((ev) => doneIds.has(ev.id)).length,
@@ -431,42 +742,139 @@ export default function App() {
 
   const hasActiveFilters = Boolean(selectedDate || categoryFilter !== 'all' || searchQuery.trim());
 
+  // Render Admin Auth Gate when visiting #/admin without valid session
+  if (route === 'admin' && !isAdminAuthenticated) {
+    if (!backendBootstrapped || !sessionChecked) {
+      return (
+        <div className="flex min-h-dvh items-center justify-center bg-[#F7F6F3] px-4">
+          <div className="w-full max-w-[400px] space-y-3 rounded-2xl border border-[#E7E5E0] bg-white p-6">
+            <div className="h-5 w-32 animate-pulse rounded bg-[#ECEAE4]" />
+            <div className="h-10 animate-pulse rounded-xl bg-[#F3F2EE]" />
+            <div className="h-10 animate-pulse rounded-xl bg-[#F3F2EE]" />
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <>
+        <AdminAuthGate
+          backendConfig={backendConfig}
+          calendarTitle={activeBundle.meta.title}
+          onLoginSuccess={(token) => {
+            saveAdminSessionToken(token);
+            setAdminToken(token);
+            void refreshCloudData(backendConfig, true);
+            showToast('登录成功，欢迎进入管理后台');
+          }}
+          onBackendConfigured={(nextCfg) => {
+            setBackendConfig(nextCfg);
+            void refreshCloudData(nextCfg, false);
+          }}
+          onEnterLocalPreview={() => {
+            setAdminLocalPreview(true);
+            showToast('已进入本地离线试用模式');
+          }}
+          onBackToStudent={() => navigateHash('#/')}
+          onCopy={handleCopy}
+        />
+        <div
+          role="status"
+          aria-live="polite"
+          className={[
+            'pointer-events-none fixed bottom-6 left-1/2 z-[60] -translate-x-1/2 rounded-full bg-[#1C1917] px-4 py-2 text-xs font-medium text-white shadow-lg transition-all duration-200',
+            toastMsg ? 'translate-y-0 opacity-100' : 'translate-y-2 opacity-0',
+          ].join(' ')}
+        >
+          {toastMsg ?? ''}
+        </div>
+      </>
+    );
+  }
+
   return (
     <div className="min-h-dvh overflow-x-clip bg-[#F7F6F3] text-[#1C1917]">
-      {/* Preview mode exit strip */}
-      {previewStudentMode && (
+      {/* Admin status bar (only visible in authenticated Admin Mode) */}
+      {isAdminMode && (
         <div className="bg-[#1C1917] px-4 py-2 text-xs text-white">
-          <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-3">
-            <span>当前正在预览同学们点开分享链接后看到的只读视图</span>
-            <button
-              type="button"
-              onClick={() => setPreviewStudentMode(false)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-white/15 px-2.5 py-1 font-medium text-white hover:bg-white/25"
-            >
-              <EyeOff className="h-3.5 w-3.5" />
-              返回管理端
-            </button>
+          <div className="mx-auto flex max-w-[1160px] flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span
+                className={`h-2 w-2 rounded-full ${isCloudConnected ? 'bg-[#4ADE80]' : 'bg-[#FBBF24]'}`}
+              />
+              <span className="font-medium">
+                {isCloudConnected
+                  ? cloudSaving
+                    ? '管理员后台 · 正在同步到云端...'
+                    : '管理员后台 · 云端实时同步中'
+                  : '管理员后台 · 本地预览模式（未接云端）'}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              {!isCloudConnected && (
+                <button
+                  type="button"
+                  onClick={() => setAdminLocalPreview(false)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#2563EB] px-2.5 py-1 font-medium text-white hover:bg-[#1D4ED8]"
+                >
+                  <Database className="h-3 w-3" />
+                  接入 Supabase 云端
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => navigateHash('#/')}
+                className="inline-flex items-center gap-1 rounded-lg bg-white/12 px-2.5 py-1 font-medium text-white hover:bg-white/22"
+              >
+                <Eye className="h-3 w-3" />
+                查看同学端
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAdminLogout()}
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-white/75 hover:bg-white/12 hover:text-white"
+              >
+                <LogOut className="h-3 w-3" />
+                退出
+              </button>
+            </div>
           </div>
         </div>
       )}
 
-      {/* Broken share link notice */}
+      {/* Broken offline share link banner */}
       {shareLinkBroken && (
         <div className="border-b border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B]">
           <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-3">
             <span className="inline-flex items-center gap-1.5">
               <AlertTriangle className="h-4 w-4 shrink-0" />
-              该分享链接不完整或已被截断，无法读取内容。请联系发布者重新发送链接。
+              该分享链接不完整或已被截断，无法读取内容。
             </span>
             <button
               type="button"
-              onClick={() => {
-                setShareLinkBroken(false);
-                window.history.replaceState(null, '', window.location.pathname + window.location.search);
-              }}
+              onClick={() => navigateHash('#/')}
               className="shrink-0 font-medium underline"
             >
-              打开本地日历
+              返回首页
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Cloud fetch error banner */}
+      {cloudError && isCloudConnected && (
+        <div className="border-b border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-xs text-[#991B1B]">
+          <div className="mx-auto flex max-w-[1160px] items-center justify-between gap-3">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              {cloudError}
+            </span>
+            <button
+              type="button"
+              onClick={() => void refreshCloudData(backendConfig, false)}
+              className="shrink-0 rounded-lg bg-white px-2.5 py-1 font-medium text-[#991B1B] shadow-2xs hover:bg-[#FEE2E2]"
+            >
+              重试拉取
             </button>
           </div>
         </div>
@@ -480,9 +888,10 @@ export default function App() {
               <h1 className="truncate text-[17px] font-bold tracking-[-0.02em] text-[#1C1917] sm:text-[19px]">
                 {activeBundle.meta.title}
               </h1>
-              {isSharedView && (
-                <span className="hidden shrink-0 rounded-full bg-[#ECEAE4] px-2 py-0.5 text-[11px] font-medium text-[#57534E] sm:inline-flex">
-                  同学查看版
+              {!isAdminMode && isCloudConnected && (
+                <span className="hidden shrink-0 items-center gap-1 rounded-full bg-[#F0FDF4] px-2 py-0.5 text-[11px] font-medium text-[#15803D] sm:inline-flex">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#15803D]" />
+                  实时同步
                 </span>
               )}
             </div>
@@ -492,9 +901,9 @@ export default function App() {
             </p>
           </div>
 
-          {/* Actions */}
+          {/* Right Action Controls */}
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-            {!isSharedView ? (
+            {isAdminMode ? (
               <>
                 <button
                   type="button"
@@ -527,8 +936,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setSettingsOpen(true)}
-                  aria-label="日历与解析设置"
-                  title="日历与解析设置"
+                  aria-label="后台与解析设置"
+                  title="后台与解析设置"
                   className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[#E7E5E0] bg-white text-[#57534E] transition-colors hover:bg-[#F5F4F0] hover:text-[#1C1917] sm:h-9 sm:w-9"
                 >
                   <Settings2 className="h-4 w-4" />
@@ -536,24 +945,26 @@ export default function App() {
               </>
             ) : (
               <>
+                {isCloudConnected && (
+                  <button
+                    type="button"
+                    onClick={() => void refreshCloudData(backendConfig, false)}
+                    aria-label="刷新最新日程"
+                    title="刷新最新日程"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-xl border border-[#E7E5E0] bg-white text-[#57534E] transition-colors hover:bg-[#F5F4F0] hover:text-[#1C1917] sm:h-9 sm:w-9"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 sm:h-4 sm:w-4 ${cloudLoading ? 'animate-spin' : ''}`} />
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleExportAllIcs}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1917] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-[#292524] sm:px-3.5 sm:text-sm"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[#1C1917] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#292524] sm:px-3.5 sm:py-2 sm:text-sm"
                 >
-                  <CalendarPlus className="h-4 w-4" />
+                  <CalendarPlus className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                   <span>导入手机日历</span>
                 </button>
-                {sharedBundle && !previewStudentMode && (
-                  <button
-                    type="button"
-                    onClick={handleCloneSharedToLocal}
-                    className="hidden items-center gap-1.5 rounded-xl border border-[#E7E5E0] bg-white px-3 py-2 text-xs font-medium text-[#57534E] hover:bg-[#F5F4F0] hover:text-[#1C1917] sm:inline-flex"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    复制为我的日历
-                  </button>
-                )}
               </>
             )}
           </div>
@@ -636,23 +1047,23 @@ export default function App() {
 
           {/* Right Column: Controls + Grouped Agenda List */}
           <section className="w-full min-w-0 flex-1 space-y-4">
-            {/* First-time demo hint (Admin only) */}
-            {!isSharedView && showDemoBanner && activeBundle.events.length > 0 && (
+            {/* Local preview demo hint (only in Admin local preview mode) */}
+            {isAdminMode && !isCloudConnected && showDemoBanner && activeBundle.events.length > 0 && (
               <div className="flex flex-col gap-2.5 rounded-2xl border border-[#E7E5E0] bg-white px-4 py-3 text-xs text-[#57534E] sm:flex-row sm:items-center sm:justify-between">
                 <span>
-                  当前展示 3 条示例事务供预览。你可以直接粘贴老师通知体验自动拆解，或一键清空示例。
+                  当前展示 3 条本地示例事务。连接 Supabase 后，你在此发布的通知将实时同步给所有同学。
                 </span>
                 <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => setImporterOpen(true)}
+                    onClick={() => setAdminLocalPreview(false)}
                     className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] px-2.5 py-1 font-medium text-[#1D4ED8] hover:bg-[#DBEAFE]"
                   >
-                    去导入通知
+                    接入云端
                   </button>
                   <button
                     type="button"
-                    onClick={handleClearAllEvents}
+                    onClick={() => void handleClearAllEvents()}
                     className="rounded-lg border border-[#E7E5E0] bg-white px-2.5 py-1 font-medium text-[#57534E] hover:bg-[#F5F4F0]"
                   >
                     清空示例
@@ -779,8 +1190,21 @@ export default function App() {
               </div>
             )}
 
-            {/* Grouped Agenda List */}
-            {groupedEvents.length > 0 ? (
+            {/* Skeleton loading state during initial cloud fetch */}
+            {cloudLoading && isCloudConnected && !cloudBundle ? (
+              <div className="space-y-2.5">
+                {[1, 2, 3].map((idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-2xl border border-[#E7E5E0] bg-white p-4 space-y-2.5"
+                  >
+                    <div className="h-4 w-28 animate-pulse rounded bg-[#ECEAE4]" />
+                    <div className="h-5 w-3/4 animate-pulse rounded bg-[#F2F0EB]" />
+                    <div className="h-7 w-32 animate-pulse rounded-lg bg-[#F5F4F0]" />
+                  </div>
+                ))}
+              </div>
+            ) : groupedEvents.length > 0 ? (
               <div className="space-y-5">
                 {groupedEvents.map((group) => (
                   <div key={group.id}>
@@ -824,11 +1248,11 @@ export default function App() {
                   <div className="mx-auto max-w-sm">
                     <h3 className="text-base font-semibold text-[#1C1917]">日历里还没有事务</h3>
                     <p className="mt-1.5 text-xs leading-relaxed text-[#78716C]">
-                      {isSharedView
-                        ? '发布者暂未添加待办事务，请等待群里最新日历更新。'
-                        : '把微信或 QQ 群里老师发的通知直接复制进来，网页会自动拆解出截止时间、提交途径链接和文件命名格式。'}
+                      {isAdminMode
+                        ? '把微信或 QQ 群里老师发的通知直接复制进来，自动拆解出截止日期、提交途径链接和文件命名格式。'
+                        : '班委暂未发布新的待办事务，有新通知时此处会自动更新。'}
                     </p>
-                    {!isSharedView && (
+                    {isAdminMode && (
                       <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
                         <button
                           type="button"
@@ -878,18 +1302,19 @@ export default function App() {
               </div>
             )}
 
-            {/* Mobile quiet footer note in shared view */}
-            {isSharedView && sharedBundle && !previewStudentMode && (
-              <div className="pt-4 text-center text-xs text-[#78716C] sm:hidden">
-                <p>勾选完成进度仅保存在你的手机本地</p>
+            {/* Quiet footer on Student View with discreet Admin Entry */}
+            {!isAdminMode && (
+              <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-[#ECEAE4] pt-4 text-xs text-[#78716C]">
+                <span>勾选“已完成”仅保存在当前设备本地，不影响他人</span>
                 <button
                   type="button"
-                  onClick={handleCloneSharedToLocal}
-                  className="mt-1.5 font-medium text-[#2563EB] underline underline-offset-2"
+                  onClick={() => navigateHash('#/admin')}
+                  className="inline-flex items-center gap-1 font-medium text-[#78716C] transition-colors hover:text-[#1C1917]"
                 >
-                  复制到本地管理端自行编辑
+                  <Lock className="h-3 w-3" />
+                  管理员入口
                 </button>
-              </div>
+              </footer>
             )}
           </section>
         </div>
@@ -900,17 +1325,17 @@ export default function App() {
         <EventDetailSheet
           event={detailState.event}
           mode={detailState.mode}
-          isAdmin={!isSharedView}
+          isAdmin={isAdminMode}
           isDone={detailState.event ? doneIds.has(detailState.event.id) : false}
           onClose={() => setDetailState(null)}
           onToggleDone={handleToggleDone}
-          onSave={handleSaveSingleEvent}
-          onDelete={handleDeleteEvent}
+          onSave={(saved, isNew) => void handleSaveSingleEvent(saved, isNew)}
+          onDelete={(id) => void handleDeleteEvent(id)}
           onCopy={handleCopy}
         />
       )}
 
-      {importerOpen && !isSharedView && (
+      {importerOpen && isAdminMode && (
         <NoticeImporterSheet
           llmConfig={llmConfig}
           onClose={() => setImporterOpen(false)}
@@ -918,32 +1343,44 @@ export default function App() {
             setImporterOpen(false);
             setSettingsOpen(true);
           }}
-          onCommitEvents={handleCommitImportedEvents}
+          onCommitEvents={(items) => void handleCommitImportedEvents(items)}
         />
       )}
 
-      {shareOpen && !isSharedView && (
+      {shareOpen && isAdminMode && (
         <ShareSheet
-          bundle={adminBundle}
+          bundle={activeBundle}
+          backendConfig={backendConfig}
           onClose={() => setShareOpen(false)}
           onPreviewStudentView={() => {
             setShareOpen(false);
-            setPreviewStudentMode(true);
+            navigateHash('#/');
           }}
           onCopy={handleCopy}
         />
       )}
 
-      {settingsOpen && !isSharedView && (
+      {settingsOpen && isAdminMode && (
         <SettingsSheet
-          meta={adminBundle.meta}
-          bundle={adminBundle}
+          meta={activeBundle.meta}
+          bundle={activeBundle}
           llmConfig={llmConfig}
+          backendConfig={backendConfig}
+          adminToken={adminToken}
           onClose={() => setSettingsOpen(false)}
           onSaveMeta={handleSaveMeta}
           onSaveLlmConfig={handleSaveLlmConfig}
           onImportBundle={handleImportBundle}
           onClearAllEvents={handleClearAllEvents}
+          onOpenCloudSetup={() => setAdminLocalPreview(false)}
+          onDisconnectLocalCloud={() => {
+            clearLocalBackendOverride();
+            clearAdminSessionToken();
+            setAdminToken(null);
+            setCloudBundle(null);
+            setBackendConfig({ supabaseUrl: '', supabaseAnonKey: '', source: 'none' });
+            showToast('已断开本机测试云端配置');
+          }}
         />
       )}
 
