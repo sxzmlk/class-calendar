@@ -84,11 +84,16 @@ export function mapDbRowToEvent(row: DbEventRow): CalendarEvent {
 }
 
 function makeHeaders(cfg: Pick<BackendConfig, 'supabaseAnonKey'>): Record<string, string> {
-  return {
-    apikey: cfg.supabaseAnonKey,
-    Authorization: `Bearer ${cfg.supabaseAnonKey}`,
+  const key = cfg.supabaseAnonKey.trim();
+  const headers: Record<string, string> = {
+    apikey: key,
     'Content-Type': 'application/json',
   };
+  // Legacy anon keys are JWTs (3 dot-separated segments); new sb_publishable_ keys only need `apikey`
+  if (key.split('.').length === 3) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
 }
 
 async function fetchWithTimeout(
@@ -114,9 +119,11 @@ async function parseErrorResponse(res: Response): Promise<BackendApiError> {
   let message = `后端请求失败 (${res.status})`;
   let unauthorized = res.status === 401;
   try {
-    const body = (await res.json()) as { message?: string; error?: string; hint?: string };
+    const body = (await res.json()) as { code?: string; message?: string; error?: string; hint?: string };
     const rawMsg = body.message || body.error || '';
-    if (rawMsg.includes('ADMIN_UNAUTHORIZED')) {
+    if (body.code === 'PGRST205' || rawMsg.includes('Could not find the table')) {
+      message = '云端数据库表尚未初始化，请先在 Supabase SQL Editor 执行 schema.sql 脚本';
+    } else if (rawMsg.includes('ADMIN_UNAUTHORIZED')) {
       unauthorized = true;
       message = rawMsg.replace(/^.*ADMIN_UNAUTHORIZED:\s*/, '').trim() || '管理员登录已过期，请重新登录';
     } else if (rawMsg) {

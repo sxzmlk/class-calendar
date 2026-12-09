@@ -8,7 +8,10 @@ const LOCAL_BACKEND_CONFIG_KEY = 'class_calendar_supabase_config_v1';
 const ADMIN_SESSION_TOKEN_KEY = 'class_calendar_admin_session_v1';
 
 export function normalizeSupabaseUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+  return raw
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/rest\/v1$/i, '');
 }
 
 export function isValidBackendConfig(cfg: { supabaseUrl?: string; supabaseAnonKey?: string } | null): boolean {
