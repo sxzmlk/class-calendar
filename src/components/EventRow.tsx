@@ -22,9 +22,16 @@ export function EventRow({ event, isDone, onToggleDone, onSelect, onCopy }: Even
         ? 'bg-[#FFFBEB] text-[#B45309]'
         : 'bg-[#F3F2EE] text-[#57534E]';
 
+  const isSameDayRange = Boolean(
+    event.startTime &&
+      event.deadlineTime &&
+      (!event.startDate || event.startDate === event.deadlineDate) &&
+      event.startTime !== event.deadlineTime
+  );
+
   const dateLine = event.deadlineDate
     ? `${formatReadableDate(event.deadlineDate)}${
-        event.startTime && event.deadlineTime
+        isSameDayRange
           ? ` ${event.startTime}–${event.deadlineTime}`
           : event.deadlineTime
             ? ` ${event.deadlineTime}`

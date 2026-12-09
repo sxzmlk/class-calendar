@@ -213,7 +213,10 @@ export function EventDetailSheet({
                 <span className="inline-flex items-center gap-1.5 font-medium text-[#1C1917]">
                   <Clock className="h-4 w-4 text-[#78716C]" />
                   {event.deadlineDate ? formatReadableDate(event.deadlineDate) : '待补充截止日期'}
-                  {event.startTime && event.deadlineTime
+                  {event.startTime &&
+                  event.deadlineTime &&
+                  (!event.startDate || event.startDate === event.deadlineDate) &&
+                  event.startTime !== event.deadlineTime
                     ? ` ${event.startTime}–${event.deadlineTime}`
                     : event.deadlineTime
                       ? ` ${event.deadlineTime}`
