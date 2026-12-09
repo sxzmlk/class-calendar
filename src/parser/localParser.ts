@@ -145,23 +145,36 @@ function extractNamingFormat(text: string): string | undefined {
 }
 
 function extractCourseOrSource(text: string): string | undefined {
-  // Match 【数据结构】 or [辅导员通知]
-  const bracketRe = /[【\[]([^】\]]{2,20})[】\]]/g;
+  // Match 【数据结构】, [辅导员通知], 【2026–2027学年第1学期四史课程解锁复习暨期末考试通知】
+  const bracketRe = /[【\[]([^】\]]{2,48})[】\]]/g;
   for (const m of text.matchAll(bracketRe)) {
     const raw = m[1].trim();
     const stripped = raw
-      .replace(/(?:重要|紧急|课程|期末|最新)?(?:通知|提醒|公告|安排|事项)$/g, '')
+      .replace(/^关于/, '')
+      .replace(/^20\d{2}\s*[-–—~～]\s*20\d{2}\s*学年(?:第[12一二]学期|[上下春夏秋冬]季?学期)?\s*/, '')
+      .replace(/^20\d{2}年?(?:春|夏|秋|冬|上|下)季?学期\s*/, '')
+      .replace(/(?:解锁复习暨|复习暨|重修暨)?(?:期末|期中)?(?:考试|考查|补考|作业|实验|重要|紧急|最新)?(?:通知|提醒|公告|安排|事项)$/g, '')
       .trim();
-    if (stripped.length >= 2 && stripped.length <= 16) {
+    if (stripped.length >= 2 && stripped.length <= 18) {
       return stripped;
     }
   }
 
-  // Match 《软件工程》 (but avoid picking experiment/chapter titles if a course tag already existed)
-  const bookRe = /《([^》]{2,18})》/;
-  const bookMatch = bookRe.exec(text);
-  if (bookMatch && !/(实验|报告|表格|通知|申请表|指南|手册)/.test(bookMatch[1])) {
-    return bookMatch[1].trim();
+  // Match single 《软件工程》 (skip lists of multiple book titles like 《党史》、《新中国史》)
+  const allBooks = [...text.matchAll(/《([^》]{2,18})》/g)];
+  if (allBooks.length === 1 && !/(实验|报告|表格|通知|申请表|指南|手册)/.test(allBooks[0][1])) {
+    return allBooks[0][1].trim();
+  }
+
+  // Recognize common university course/exam names in short notices
+  const commonCourseRe =
+    /(C\+\+|C语言|Java|Python|高等数学|高数|线性代数|线代|大学物理|大物|概率论|离散数学|数据结构|操作系统|计算机网络|软件工程|数据库|英语四级|英语六级|四六级|大学英语|体育课|体育|四史课程|四史|马原|毛概|习概|近代史|思政)/i;
+  const courseMatch = commonCourseRe.exec(text);
+  if (courseMatch) {
+    const matched = courseMatch[1];
+    if (/^c语言$/i.test(matched)) return 'C语言';
+    if (/^c\+\+$/i.test(matched)) return 'C++';
+    return matched;
   }
 
   // Fallback: match "XX老师" / "辅导员" / "教务处" / "班委"
@@ -173,13 +186,17 @@ function extractCourseOrSource(text: string): string | undefined {
 }
 
 function inferCategory(text: string): EventCategory {
-  if (/(考试|期中|期末考|随堂测|测验|答辩|补考|缓考|四六级|机考|笔试|抽查|开卷|闭卷)/.test(text)) {
+  // Review / online course task-point progress belongs to homework/study even when mentioning 考试资格
+  if (/(?:^|\n|\s)(?:[（(]?\d{1,2}[）).、]\s*)?复习/.test(text) || (/任务点|刷课|章节解锁/.test(text) && !/考试时间|笔试|机考/.test(text))) {
+    return 'homework';
+  }
+  if (/(考试|期中|期末考|随堂测|测验|答辩|补考|缓考|四六级|四级|六级|机考|笔试|抽查|开卷|闭卷|体测)/.test(text)) {
     return 'exam';
   }
   if (/(实验|作业|报告|论文|课程设计|大作业|代码|源码|PPT|ppt|习题|实验箱|实习报告|读书笔记|小论文)/.test(text)) {
     return 'homework';
   }
-  if (/(比赛|竞赛|讲座|沙龙|志愿|社会实践|招新|社团|晚会|运动会|打卡|报名参加|活动报名|宣讲会)/.test(text)) {
+  if (/(跑操|晨跑|体锻|比赛|竞赛|讲座|沙龙|志愿|社会实践|招新|社团|晚会|运动会|打卡|报名参加|活动报名|宣讲会)/.test(text)) {
     return 'activity';
   }
   if (/(问卷|统计|收集表|评优|奖学金|助学金|医保|签字|班会|团日|党员|入党|离校|返校|去向|学籍|核对|信息采集|辅导员)/.test(text)) {
@@ -190,13 +207,13 @@ function inferCategory(text: string): EventCategory {
 
 function inferPriority(text: string, category: EventCategory): EventPriority {
   if (category === 'exam') return 'high';
-  if (/(重要|紧急|务必|必须|不可漏填|全员|全体|逾期不|严禁|奖学金|评优|挂科|否则无法)/.test(text)) {
+  if (/(重要|紧急|务必|必须|不可漏填|全员|全体|逾期不|严禁|奖学金|评优|挂科|否则无法|无考试资格|无法进入)/.test(text)) {
     return 'high';
   }
   return 'normal';
 }
 
-function extractRequirements(text: string, namingFormat?: string): string[] {
+function extractRequirements(text: string, namingFormat?: string, alternativeNote?: string): string[] {
   const reqs: string[] = [];
   const pushUnique = (item: string) => {
     const cleaned = item.trim().replace(/^[•·\-—\d.、()（）]+\s*/, '').replace(/[；;。]+$/, '').trim();
@@ -206,6 +223,10 @@ function extractRequirements(text: string, namingFormat?: string): string[] {
       reqs.push(cleaned);
     }
   };
+
+  if (alternativeNote) {
+    pushUnique(`待定/可选日期：${alternativeNote}（已按较早日期提醒）`);
+  }
 
   // 1. Check explicit requirement section ("提交要求：" followed by numbered bullets)
   const reqSectionRe = /(?:提交要求|具体要求|注意事项|要求如下|格式要求|说明)\s*[:：]\s*([\s\S]+)$/;
@@ -224,15 +245,25 @@ function extractRequirements(text: string, namingFormat?: string): string[] {
     }
   }
 
-  // 2. Parenthesized concise constraints like （每组3-4人，仅组长填写一次即可）
-  const parenRe = /[（(]([^）)\n]{4,48})[）)]/g;
+  // 2. Parenthesized concise constraints like （请认真完成课程任务点安排，低于90%无考试资格...）
+  const parenRe = /[（(]([^）)\n]{4,72})[）)]/g;
   for (const m of text.matchAll(parenRe)) {
     const content = m[1].trim();
     if (/^https?:\/\//i.test(content)) continue;
     if (/^(?:周|星期|礼拜)[一二三四五六日天]$/.test(content)) continue;
-    if (/(每组|组长|格式|字数|提前|独立|纸质|PDF|zip|压缩|抄袭|逾期|仅|只需|注意|含|带)/i.test(content)) {
+    if (
+      /(每组|组长|格式|字数|提前|独立|纸质|PDF|zip|压缩|抄袭|逾期|仅|只需|注意|含|带|任务点|资格|考试系统|学习通|APP|解锁|低于|不得)/i.test(
+        content
+      )
+    ) {
       pushUnique(content);
     }
+  }
+
+  // 2.5 Multiple book-title subjects (e.g., 《改革开放史》、《社会主义发展史》...)
+  const bookMatches = [...text.matchAll(/《[^》]{2,20}》/g)].map((m) => m[0]);
+  if (bookMatches.length >= 2) {
+    pushUnique(`考试/涉及科目：${bookMatches.join('、')}`);
   }
 
   // 3. Key requirement clauses anywhere in the segment
@@ -261,10 +292,11 @@ function buildTitle(
   chunk: string,
   course: string | undefined,
   category: EventCategory,
-  submission: SubmissionInfo
+  submission: SubmissionInfo,
+  contextHeader?: string
 ): string {
   // Remove leading numbering like "1. " / "（2）" / "①" / "一、"
-  let cleaned = chunk
+  const cleaned = chunk
     .trim()
     .replace(/^(?:[（(]?\d{1,2}[）).、]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+[、.])\s*/, '')
     .replace(/^(?:另外|此外|同时|还有|顺便)[，,：:\s]*/, '')
@@ -283,6 +315,18 @@ function buildTitle(
         candidate
       )
     ) {
+      // Refine generic time labels like "复习时间" / "考试时间、考试科目" with scoped course context
+      if (/^(?:复习时间|复习安排)$/.test(candidate)) {
+        const suffix = /任务点/.test(chunk) ? '复习与任务点截止' : '复习截止';
+        return course ? `${course} · ${suffix}` : suffix;
+      }
+      if (/^考试时间(?:[、/及与]考试科目)?$/.test(candidate)) {
+        const suffix = /期末/.test(`${contextHeader ?? ''} ${chunk}`) ? '期末考试' : '考试';
+        return course ? `${course} · ${suffix}` : suffix;
+      }
+      if (course && !candidate.includes(course) && candidate.length <= 8 && /(时间|安排|截止|答辩|考试|提交)$/.test(candidate)) {
+        return `${course} · ${candidate}`;
+      }
       return candidate;
     }
   }
@@ -336,19 +380,29 @@ function buildTitle(
     return course && !topic.includes(course) ? `${course} · ${topic}` : topic;
   }
 
-  // Fallback: remove common temporal filler words and take concise prefix
+  // Fallback: remove temporal expressions cleanly while preserving concise subject/event labels
+  const dateToken =
+    '(?:20\\d{2}年)?(?:\\d{1,2}月\\d{1,2}(?:[日号]|(?![\\d年]))|今天|明天|后天|大后天|今晚|明晚|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天])';
+  const timeToken =
+    '(?:\\s*(?:凌晨|早上|上午|中午|下午|晚上|晚)?\\s*(?:\\d{1,2}[:：]\\d{2}|\\d{1,2}点半?|\\d{1,2}点\\d{1,2}分?))?';
+  const temporalRe = new RegExp(
+    `(?:请)?(?:各位|全体|各组|各班)?(?:同学们?|组长|班委|大家)?(?:务必)?(?:于|在)?${dateToken}${timeToken}(?:\\s*(?:或|或者|至|到|[-~～—–]{1,3})\\s*${dateToken}${timeToken})?(?:\\s*(?:前|之前|召开|举行))?`,
+    'g'
+  );
+
   const compact = core
-    .replace(
-      /(?:请)?(?:各位|全体|各组|各班)?(?:同学们?|组长|班委|大家)?(?:务必)?(?:于|在)?(?:20\d{2}年)?(?:\d{1,2}月\d{1,2}[日号]|今天|明天|后天|大后天|今晚|明晚|(?:下下|下|本|这)?(?:周|星期|礼拜)[一二三四五六日天]).{0,10}?(?:前|之前|截止|召开|举行)?/g,
-      ''
-    )
+    .replace(temporalRe, '')
     .replace(/^[，,：:\s的与和在至到]+/, '')
+    .replace(/^c语言/i, 'C语言')
     .trim();
 
-  if (compact.length >= 3) {
+  if (compact.length >= 2) {
     const trimmed = compact.split(/[，,：:]/)[0].trim().slice(0, 24);
-    if (trimmed.length >= 3) {
-      return course && !trimmed.includes(course) && trimmed.length <= 12 ? `${course} · ${trimmed}` : trimmed;
+    if (trimmed.length >= 2) {
+      if (course && !trimmed.toLowerCase().includes(course.toLowerCase()) && trimmed.length <= 10) {
+        return `${course} · ${trimmed}`;
+      }
+      return trimmed;
     }
   }
 
@@ -373,19 +427,84 @@ function isRequirementHeaderLine(line: string): boolean {
   );
 }
 
-/**
- * Split a raw teacher notification into 1 or more task chunks while keeping
- * shared header context and avoiding splitting single-task numbered requirements.
- */
-function segmentNotice(rawText: string, referenceDate: Date): { headerContext: string; chunks: string[] } {
-  const normalized = rawText.replace(/\r\n/g, '\n').trim();
-  const lines = normalized.split('\n').map((l) => l.trim()).filter(Boolean);
+function isTrailingFooterLine(line: string): boolean {
+  return /^(?:详细内容见附件|详情见附件|详见附件|具体见附件|见附件|特此通知|请互相转告|收到请回复)[。！!]*$/.test(
+    line.trim()
+  );
+}
 
-  if (lines.length === 0) {
-    return { headerContext: '', chunks: [] };
+/**
+ * Split text on top-level commas / semicolons while respecting (), （）, 【】, [], 《》 nesting.
+ */
+function splitTopLevelCommas(text: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if ('(（【[《'.includes(ch)) {
+      depth++;
+      current += ch;
+    } else if (')）】]》'.includes(ch)) {
+      depth = Math.max(0, depth - 1);
+      current += ch;
+    } else if (depth === 0 && (ch === '，' || ch === ',' || ch === '；' || ch === ';')) {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function splitSentenceIfCommaMultiDated(sentence: string, referenceDate: Date): string[] {
+  const parts = splitTopLevelCommas(sentence);
+  if (parts.length < 2) return [sentence];
+
+  const datedCount = parts.filter((p) => Boolean(extractChineseDateTime(p, referenceDate))).length;
+  if (datedCount < 2) return [sentence];
+
+  // Merge any undated short trailing clause onto the preceding dated item
+  // EXCEPT standalone bracketed headers like 【...通知】 which are preserved separately.
+  const merged: string[] = [];
+  for (const part of parts) {
+    const hasDate = Boolean(extractChineseDateTime(part, referenceDate));
+    const isBracketHeader = /^[【\[][^】\]]+[】\]]$/.test(part);
+    if (hasDate || isBracketHeader || merged.length === 0) {
+      merged.push(part);
+    } else {
+      merged[merged.length - 1] = `${merged[merged.length - 1]}，${part}`;
+    }
+  }
+  return merged;
+}
+
+interface SegmentedChunk {
+  text: string;
+  headerContext: string;
+}
+
+/**
+ * Split a raw teacher notification into 1 or more scoped task chunks while keeping
+ * header context scoped strictly to the block it introduces and avoiding splitting
+ * single-task numbered requirements.
+ */
+function segmentNotice(rawText: string, referenceDate: Date): SegmentedChunk[] {
+  const normalized = rawText.replace(/\r\n/g, '\n').trim();
+  const rawLines = normalized.split('\n').map((l) => l.trim()).filter(Boolean);
+
+  // Drop pure trailing attachment/footer notes like "详细内容见附件"
+  while (rawLines.length > 1 && isTrailingFooterLine(rawLines[rawLines.length - 1])) {
+    rawLines.pop();
   }
 
-  // 1. Check for top-level numbered items (e.g. "1. ...", "2. ...", "一、...", "（1）...")
+  const lines = rawLines;
+  if (lines.length === 0) return [];
+
+  // 1. Check for top-level numbered items (e.g. "1. ...", "2. ...", "1、...", "一、...", "（1）...")
   const itemStartRe = /^(?:[（(]?\d{1,2}[）).、]|[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十]+[、.])\s*/;
 
   let firstNumberedIdx = -1;
@@ -424,21 +543,45 @@ function segmentNotice(rawText: string, referenceDate: Date): { headerContext: s
       });
 
       const precedingHasDate = Boolean(extractChineseDateTime(precedingText, referenceDate));
-      // Split into multiple tasks if at least 2 numbered blocks carry independent task signals
-      // and the header itself isn't already a complete dated assignment introducing rules.
-      if (blocksWithSignals.length >= 2 && !(precedingHasDate && blocksWithSignals.every((b) => !extractChineseDateTime(b, referenceDate)))) {
-        return {
-          headerContext: precedingText,
-          chunks: numberedBlocks,
-        };
+      const numberedHaveDates = numberedBlocks.some((b) => Boolean(extractChineseDateTime(b, referenceDate)));
+
+      if (blocksWithSignals.length >= 2 && !(precedingHasDate && !numberedHaveDates)) {
+        // Hybrid check: preceding text may contain standalone dated items BEFORE a trailing header
+        // e.g. "c语言机考12月11日12点，12月12日英语四级考试，...，【四史课程通知】"
+        const leadingChunks: SegmentedChunk[] = [];
+        let numberedHeaderContext = precedingText;
+
+        if (precedingHasDate) {
+          const preParts = precedingLines.flatMap((line) => splitSentenceIfCommaMultiDated(line, referenceDate));
+          const trailingHeaders: string[] = [];
+          // Walk backwards to peel off trailing undated header(s) belonging to the numbered list
+          while (
+            preParts.length > 0 &&
+            !extractChineseDateTime(preParts[preParts.length - 1], referenceDate)
+          ) {
+            trailingHeaders.unshift(preParts.pop()!);
+          }
+          for (const part of preParts) {
+            leadingChunks.push({ text: part, headerContext: '' });
+          }
+          numberedHeaderContext = trailingHeaders.join('\n');
+        }
+
+        return [
+          ...leadingChunks,
+          ...numberedBlocks.map((block) => ({
+            text: block,
+            headerContext: numberedHeaderContext,
+          })),
+        ];
       }
     }
 
     // Otherwise the whole notice is a single task with numbered requirements
-    return { headerContext: '', chunks: [normalized] };
+    return [{ text: lines.join('\n'), headerContext: '' }];
   }
 
-  // 2. Non-numbered notice: check paragraph/sentence level splits when multiple distinct dated tasks appear
+  // 2. Non-numbered notice: check paragraph/sentence/comma-level splits
   const headerLines: string[] = [];
   const bodyLines: string[] = [];
 
@@ -462,16 +605,17 @@ function segmentNotice(rawText: string, referenceDate: Date): { headerContext: s
   const headerContext = headerLines.join('\n');
   const bodyText = bodyLines.join('\n');
 
-  // Split body into sentences while keeping URLs intact
+  // Split body into sentences, and expand comma-separated multi-dated lists
   const sentences: string[] = [];
   const rawParagraphs = bodyText.split(/\n+/).filter(Boolean);
   for (const para of rawParagraphs) {
-    // Split on Chinese sentence enders 。/！/； (not inside URLs)
     const parts = para
       .split(/(?<=[。！!；;])\s*/)
       .map((s) => s.trim())
       .filter(Boolean);
-    sentences.push(...parts);
+    for (const part of parts) {
+      sentences.push(...splitSentenceIfCommaMultiDated(part, referenceDate));
+    }
   }
 
   // Group sentences into chunks: start a new chunk when a sentence introduces a new dated task
@@ -495,10 +639,8 @@ function segmentNotice(rawText: string, referenceDate: Date): { headerContext: s
     }
   }
 
-  return {
-    headerContext,
-    chunks: chunks.length > 0 ? chunks : [normalized],
-  };
+  const finalChunks = chunks.length > 0 ? chunks : [lines.join('\n')];
+  return finalChunks.map((text) => ({ text, headerContext }));
 }
 
 export function parseNoticeLocally(rawNotice: string, referenceDate: Date = new Date()): ParseOutput {
@@ -507,20 +649,20 @@ export function parseNoticeLocally(rawNotice: string, referenceDate: Date = new 
     return { events: [], engine: 'local', warnings: ['请输入或粘贴老师通知内容'] };
   }
 
-  const { headerContext, chunks } = segmentNotice(trimmed, referenceDate);
-  const globalCourse = extractCourseOrSource(headerContext || trimmed);
+  const segmented = segmentNotice(trimmed, referenceDate);
   const warnings: string[] = [];
   const nowTs = Date.now();
 
-  const events: CalendarEvent[] = chunks.map((chunk) => {
+  const events: CalendarEvent[] = segmented.map(({ text: chunk, headerContext }) => {
     const dt = extractChineseDateTime(chunk, referenceDate);
-    const localCourse = extractCourseOrSource(chunk) ?? globalCourse;
+    const scopedCourse = headerContext ? extractCourseOrSource(headerContext) : undefined;
+    const localCourse = extractCourseOrSource(chunk) ?? scopedCourse;
     const submission = extractSubmission(chunk);
     const namingFormat = extractNamingFormat(chunk);
-    const category = inferCategory(`${localCourse ?? ''} ${chunk}`);
+    const category = inferCategory(chunk);
     const priority = inferPriority(`${headerContext} ${chunk}`, category);
-    const requirements = extractRequirements(chunk, namingFormat);
-    const title = buildTitle(chunk, localCourse, category, submission);
+    const requirements = extractRequirements(chunk, namingFormat, dt?.alternativeNote);
+    const title = buildTitle(chunk, localCourse, category, submission, headerContext);
 
     if (!dt) {
       warnings.push(`「${title}」未识别到明确截止日期，请在下方手动补充`);

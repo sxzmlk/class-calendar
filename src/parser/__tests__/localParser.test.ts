@@ -109,4 +109,58 @@ describe('parseNoticeLocally', () => {
     expect(result.events[2].category).toBe('exam');
     expect(result.events[2].submission.target).toContain('理科楼A305');
   });
+
+  it('splits real-world hybrid comma-list + formal numbered notice into 6 clean events', () => {
+    const realNotice = `c语言机考12月11日12点， 12月12日英语四级考试，体育课理论课考试12月16或12月19，跑操12月18日截止，【2026–2027学年第1学期四史课程解锁复习暨期末考试通知】
+1、复习时间：12月2日中午12:00——12月16日中午12:00（请认真完成课程任务点安排，低于90%无考试资格，无法进入考试系统）（12月2日中午12:00开始，所有章节解锁）
+2、考试时间、考试科目：12月16日中午12:40—13:40《改革开放史》、《社会主义发展史》、《党史》、《新中国史》(请提前10分钟进入超星手机端学习通APP)
+
+详细内容见附件`;
+
+    const result = parseNoticeLocally(realNotice, REF_DATE);
+    expect(result.events).toHaveLength(6);
+
+    // 1. C语言机考
+    expect(result.events[0].title).toBe('C语言机考');
+    expect(result.events[0].deadlineDate).toBe('2026-12-11');
+    expect(result.events[0].deadlineTime).toBe('12:00');
+    expect(result.events[0].category).toBe('exam');
+
+    // 2. 英语四级考试
+    expect(result.events[1].title).toBe('英语四级考试');
+    expect(result.events[1].deadlineDate).toBe('2026-12-12');
+    expect(result.events[1].category).toBe('exam');
+
+    // 3. 体育课理论课考试（省略日/号 + 备选日期）
+    expect(result.events[2].title).toBe('体育课理论课考试');
+    expect(result.events[2].deadlineDate).toBe('2026-12-16');
+    expect(result.events[2].category).toBe('exam');
+    expect(result.events[2].requirements.some((r) => r.includes('12月16或12月19'))).toBe(true);
+
+    // 4. 跑操截止
+    expect(result.events[3].title).toBe('跑操截止');
+    expect(result.events[3].deadlineDate).toBe('2026-12-18');
+    expect(result.events[3].category).toBe('activity');
+
+    // 5. 四史课程复习与任务点截止（双破折号区间）
+    expect(result.events[4].course).toBe('四史课程');
+    expect(result.events[4].title).toBe('四史课程 · 复习与任务点截止');
+    expect(result.events[4].startDate).toBe('2026-12-02');
+    expect(result.events[4].startTime).toBe('12:00');
+    expect(result.events[4].deadlineDate).toBe('2026-12-16');
+    expect(result.events[4].deadlineTime).toBe('12:00');
+    expect(result.events[4].category).toBe('homework');
+    expect(result.events[4].requirements.some((r) => r.includes('90%'))).toBe(true);
+
+    // 6. 四史课程期末考试（学习通 + 4 门科目）
+    expect(result.events[5].course).toBe('四史课程');
+    expect(result.events[5].title).toBe('四史课程 · 期末考试');
+    expect(result.events[5].deadlineDate).toBe('2026-12-16');
+    expect(result.events[5].startTime).toBe('12:40');
+    expect(result.events[5].deadlineTime).toBe('13:40');
+    expect(result.events[5].category).toBe('exam');
+    expect(result.events[5].submission.channel).toBe('学习通');
+    expect(result.events[5].requirements.some((r) => r.includes('提前10分钟'))).toBe(true);
+    expect(result.events[5].requirements.some((r) => r.includes('《改革开放史》'))).toBe(true);
+  });
 });

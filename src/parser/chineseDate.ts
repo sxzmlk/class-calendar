@@ -6,6 +6,7 @@ export interface ExtractedDateTime {
   startDate?: string;
   startTime?: string;
   matchedText: string;
+  alternativeNote?: string;
 }
 
 interface ParsedCandidate {
@@ -154,8 +155,8 @@ const TIME_FRAGMENT =
   '(?:\\s*(?:的)?\\s*(凌晨|早上|早晨|今早|明早|上午|中午|下午|午后|傍晚|晚上|晚间|晚|今晚|明晚)?\\s*(?:(\\d{1,2})[:：](\\d{2})|(\\d{1,2}|[一二两三四五六七八九十]{1,3})(?:点|时)(?:(半)|(\\d{1,2})分?)?))?';
 
 function extractTrailingTime(tail: string, implicitPeriod?: string): { time?: string; consumed: number } {
-  // Handle explicit time range like "14:00-16:00" or "9:00至11:30" right after a date
-  const rangeMatch = /^\s*(?:的)?\s*(凌晨|早上|早晨|上午|中午|下午|晚上|晚)?\s*(\d{1,2})[:：](\d{2})\s*[-~～至到—–]\s*(凌晨|早上|早晨|上午|中午|下午|晚上|晚)?\s*(\d{1,2})[:：](\d{2})/.exec(
+  // Handle explicit time range like "14:00-16:00", "12:40—13:40", "9:00至11:30" right after a date
+  const rangeMatch = /^\s*(?:的)?\s*(凌晨|早上|早晨|上午|中午|下午|晚上|晚)?\s*(\d{1,2})[:：](\d{2})\s*(?:[-~～—–]{1,3}|至|到)\s*(凌晨|早上|早晨|上午|中午|下午|晚上|晚)?\s*(\d{1,2})[:：](\d{2})/.exec(
     tail
   );
   if (rangeMatch) {
@@ -214,14 +215,14 @@ function computeDeadlineScore(text: string, start: number, end: number): number 
   if (/^\s*(?:前|之前|以前|为止|截止|截至|准时|前提交|前交|前完成|前发|前填|前报|前上传)/.test(after)) {
     score += 6;
   }
-  if (/(至|到|~|～|-|—|–)\s*$/.test(before)) {
+  if (/(?:至|到|[-~～—–]{1,3})\s*$/.test(before)) {
     score += 4;
   }
   // Weak / non-deadline cues (e.g., notice publish date or starting date)
   if (/(发布于|通知时间|即日起|自|从)\s*$/.test(before)) {
     score -= 4;
   }
-  if (/^\s*(起|开始|至|到|~|～|-|—|–)/.test(after)) {
+  if (/^\s*(?:起|开始|至|到|[-~～—–]{1,3})/.test(after)) {
     score -= 2;
   }
   return score;
@@ -270,11 +271,14 @@ export function extractChineseDateTime(text: string, referenceDate: Date = new D
     const endIndex = baseEnd + afterWeekdayOffset + consumed;
     const raw = text.slice(index, endIndex).trim();
 
-    // Check if preceded by a time range on the same date like "12月18日 14:00-16:00"
+    // Check if preceded by a time range on the same date like "12月18日 14:00-16:00" or "12月16日中午12:40—13:40"
     let startTime: string | undefined;
-    const sameDayRange = /(\d{1,2})[:：](\d{2})\s*[-~～至到—–]\s*(\d{1,2})[:：](\d{2})/.exec(raw);
+    const sameDayRange =
+      /(凌晨|早上|早晨|上午|中午|下午|晚上|晚)?\s*(\d{1,2})[:：](\d{2})\s*(?:[-~～—–]{1,3}|至|到)\s*(?:凌晨|早上|早晨|上午|中午|下午|晚上|晚)?\s*(\d{1,2})[:：](\d{2})/.exec(
+        raw
+      );
     if (sameDayRange) {
-      startTime = normalizeTime(undefined, sameDayRange[1], sameDayRange[2], false);
+      startTime = normalizeTime(sameDayRange[1], sameDayRange[2], sameDayRange[3], false);
     }
 
     candidates.push({
@@ -295,8 +299,8 @@ export function extractChineseDateTime(text: string, referenceDate: Date = new D
     pushCandidate(date, m.index ?? 0, (m.index ?? 0) + m[0].length);
   }
 
-  // 2. MM月DD日 / MM月DD号
-  const cnMonthDayRe = /(\d{1,2})\s*月\s*(\d{1,2})\s*(?:日|号)/g;
+  // 2. MM月DD日 / MM月DD号 / MM月DD (omitted 日/号 like "12月16或12月19")
+  const cnMonthDayRe = /(?<!个)(\d{1,2})\s*月\s*(\d{1,2})(?:\s*(?:日|号)|(?![\d年]))/g;
   for (const m of maskedText.matchAll(cnMonthDayRe)) {
     const date = resolveYearForMonthDay(Number(m[1]), Number(m[2]), ref);
     pushCandidate(date, m.index ?? 0, (m.index ?? 0) + m[0].length);
@@ -374,17 +378,22 @@ export function extractChineseDateTime(text: string, referenceDate: Date = new D
   // Sort candidates by textual position to detect explicit date ranges like "12月10日 至 12月15日"
   candidates.sort((a, b) => a.index - b.index);
 
-  // Merge adjacent date ranges (A 至/到/-/~ B)
+  // Merge adjacent date ranges (A 至/到/--/——/~ B) and detect alternative dates (A 或 B)
+  let alternativeNote: string | undefined;
   for (let i = 0; i < candidates.length - 1; i++) {
     const first = candidates[i];
     const second = candidates[i + 1];
     const between = maskedText.slice(first.endIndex, second.index).trim();
-    if (/^(?:至|到|~|～|-|—|–|起至|起到)$/.test(between) && second.date.getTime() >= first.date.getTime()) {
+    if (/^(?:至|到|起至|起到|[-~～—–]{1,3})$/.test(between) && second.date.getTime() >= first.date.getTime()) {
       second.isRangeEnd = true;
       second.startDate = first.date;
       second.startTime = first.time;
       second.deadlineScore += 6;
       first.deadlineScore -= 5;
+    } else if (/^(?:或|或者|\/|、)$/.test(between)) {
+      // Alternative exam/event dates: alert on the earlier date so nobody misses it
+      first.deadlineScore += 4;
+      alternativeNote = `${first.raw}${between}${second.raw}`;
     }
   }
 
@@ -401,5 +410,6 @@ export function extractChineseDateTime(text: string, referenceDate: Date = new D
     startDate: best.startDate ? formatLocalDate(best.startDate) : undefined,
     startTime: best.startTime,
     matchedText: best.raw,
+    alternativeNote,
   };
 }
